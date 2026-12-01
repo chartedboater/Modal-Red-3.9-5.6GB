@@ -1,0 +1,276 @@
+{
+ "sources": [
+  {
+   "name": "modal-red",
+   "repo": "anthroshi/Modal-Red-3.9-5.6GB",
+   "revision": "62d8adbcfefeee9973513cb8f9adb125c17a4b8d"
+  },
+  {
+   "name": "upstream",
+   "repo": "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB",
+   "revision": "5e4fec653bd6de51ff10bb5e1e11b4bdbe09fb45"
+  }
+ ],
+ "files": [
+  {
+   "path": "embed_int8.bin",
+   "size": 461333748,
+   "sha256": "18f0ba575ca2ccd486b59f54a72036ede14e69bc89dd7f21b5a91f75f5af6384"
+  },
+  {
+   "path": "head_packed.safetensors",
+   "size": 196692652,
+   "sha256": "3dc868fbbac814858797d8486390c1da9c2857ad242f407066aff515f5f40dd1"
+  },
+  {
+   "path": "l18_memory_flash.bin",
+   "size": 229234960,
+   "sha256": "48d130d449e5a08b17eb5d747f89a98ac60c8cae141bf028fdaa37a83932020e"
+  },
+  {
+   "path": "layer_00_cold.bin",
+   "size": 152290304,
+   "sha256": "017182f97915d2b07f1ec3df0376b4ca307daf0e4e350a96692c454a91323ee9"
+  },
+  {
+   "path": "layer_00_packed.safetensors",
+   "size": 129530008,
+   "sha256": "271878188acea2e332557e320aacb9c5cfc0bf1e27c816cc9bb8d0d12ef23890"
+  },
+  {
+   "path": "layer_01_cold.bin",
+   "size": 135988224,
+   "sha256": "736123bca5d62b385fa683497fb6d9b4451d95f41daca79c48770d66475ebc9f"
+  },
+  {
+   "path": "layer_01_packed.safetensors",
+   "size": 140082168,
+   "sha256": "b3dffd987c6ec44e25ac7d728cf10d9e07169deb7613321f9330783a0432114b"
+  },
+  {
+   "path": "layer_02_cold.bin",
+   "size": 151114752,
+   "sha256": "59b932edb9e769b6aa020df978471962abc04d697b5bdc656920d500224f918e"
+  },
+  {
+   "path": "layer_02_packed.safetensors",
+   "size": 151536352,
+   "sha256": "f97722f2908ab32a395380ba95dbb38f1658ca93f246f19cdf59dfd92a110d6e"
+  },
+  {
+   "path": "layer_03_cold.bin",
+   "size": 123421696,
+   "sha256": "79dd1d488727a5d00b34c8faa7d0b27fd6e423229b74c96c00cf66ee38944dfc"
+  },
+  {
+   "path": "layer_03_packed.safetensors",
+   "size": 167481336,
+   "sha256": "df250800cde702d691ea9af80d6abc2e5efab31a083f14c7bc0588895c70072e"
+  },
+  {
+   "path": "layer_04_cold.bin",
+   "size": 118735872,
+   "sha256": "7a5eead1dfd30a7b4f371e33924105c2f419e3aa61fed0b0a5c9d471a3a77a55"
+  },
+  {
+   "path": "layer_04_packed.safetensors",
+   "size": 167573656,
+   "sha256": "699fb2e04790ef8d31a507cdedd2baf3d590b561841c9bf7dbf2cabc0f00f46b"
+  },
+  {
+   "path": "layer_05_cold.bin",
+   "size": 143754240,
+   "sha256": "67f84d819db536003723397a37b2f91b83087b282d24098ef85e66fc92bd1653"
+  },
+  {
+   "path": "layer_05_packed.safetensors",
+   "size": 158569640,
+   "sha256": "4038e014990f7946cd0e8acc6244438589c27dedaa7edb9810dd3627e7a18266"
+  },
+  {
+   "path": "layer_06_cold.bin",
+   "size": 175555584,
+   "sha256": "336a7fed08552e5729e9e38f3f6f8ab2e17a64118fdc97e43b06df0d87ff8676"
+  },
+  {
+   "path": "layer_06_packed.safetensors",
+   "size": 137979880,
+   "sha256": "7bc5b58f8338d7da1ea0a2294b74f4bd1308dc811b0fb21b2e1805fb655d4ab8"
+  },
+  {
+   "path": "layer_07_cold.bin",
+   "size": 214809088,
+   "sha256": "3582380df6d32870c643ad24d7c4bbf0767cd83d264a0a9362dcde696d288dbf"
+  },
+  {
+   "path": "layer_07_packed.safetensors",
+   "size": 109465908,
+   "sha256": "41b4facb3a450cf66b4d59beab75e70a9a121db0e265793a781b04562815bd91"
+  },
+  {
+   "path": "layer_08_cold.bin",
+   "size": 235779072,
+   "sha256": "9c73400ab40d036fcb66b1a81332ffe0cbfad9e2e39185461f71ff1b8b077996"
+  },
+  {
+   "path": "layer_08_packed.safetensors",
+   "size": 119180404,
+   "sha256": "6ffcf2d7ae1453f000985f7fa9bcf18a0e8a28f4024fd5d534365204b6d9b078"
+  },
+  {
+   "path": "layer_09_cold.bin",
+   "size": 241222656,
+   "sha256": "50fd82c5296ead0a8656f0bcc53dd42800d879b20c7d6d295eb15a31706c78f9"
+  },
+  {
+   "path": "layer_09_packed.safetensors",
+   "size": 113701488,
+   "sha256": "23262927dd56659461c254e0a0aea39746de0c6b428aed88399dd31c59b3df8e"
+  },
+  {
+   "path": "layer_10_cold.bin",
+   "size": 259905536,
+   "sha256": "eaeb21c2f644e2592d98999232a121d700e7b86cb9e75bcfa5f2012415f7de01"
+  },
+  {
+   "path": "layer_10_packed.safetensors",
+   "size": 101887624,
+   "sha256": "c9a860a08ad5b866bec6a5f63ee899988906c1d7eac60a85dd5ef223fef89386"
+  },
+  {
+   "path": "layer_11_cold.bin",
+   "size": 226870272,
+   "sha256": "253f2057583697603ebaf00bb07194a7df7335585f86e8ffa32fd9711fc183ff"
+  },
+  {
+   "path": "layer_11_packed.safetensors",
+   "size": 121969916,
+   "sha256": "6dab4008f0d34678857745ac5dbf3b29348e3173fffeb34fca17f8b5716932ad"
+  },
+  {
+   "path": "layer_12_cold.bin",
+   "size": 196592640,
+   "sha256": "d826ceb9729e3f5925686fd7ba0a0cc67f066f5b84e047f657f0d53f24619050"
+  },
+  {
+   "path": "layer_12_packed.safetensors",
+   "size": 131585696,
+   "sha256": "19ed4a5a954a0cced672bc8aa9576debbdb26cfc1c6c94b07dbdbbf7cf7f5ff1"
+  },
+  {
+   "path": "layer_13_cold.bin",
+   "size": 233407488,
+   "sha256": "3e95ba80468fd29c5a6efd74826ad43228fc59b580ce0b238848f6d532ca400f"
+  },
+  {
+   "path": "layer_13_packed.safetensors",
+   "size": 113914328,
+   "sha256": "003f550c4b5c31343687a09ec088c538e028796cda892dfc3a1862c68f710457"
+  },
+  {
+   "path": "layer_14_cold.bin",
+   "size": 196903936,
+   "sha256": "b8bae39ef0ac285eb73a2888e577c70e29351cfae179e1c770f160243a960b5a"
+  },
+  {
+   "path": "layer_14_packed.safetensors",
+   "size": 129154892,
+   "sha256": "62d8fb84ccaea680fd3395608a19422c04f3f10f864e66c8c805510d3f0f4d4a"
+  },
+  {
+   "path": "layer_15_cold.bin",
+   "size": 234451968,
+   "sha256": "e899902f7f931229b4a43d2821f8888153087a6996584391102df14a91874a3c"
+  },
+  {
+   "path": "layer_15_packed.safetensors",
+   "size": 113122504,
+   "sha256": "514d6ad5d511ef28d6e8c8c6cacd9b41bd38db8580387cf848a982996d12b418"
+  },
+  {
+   "path": "layer_16_cold.bin",
+   "size": 217482240,
+   "sha256": "1b91e074b223e6cad92005b15869fc5a8262f6dc0aa998c0fa5ef90407f8ca11"
+  },
+  {
+   "path": "layer_16_packed.safetensors",
+   "size": 139778776,
+   "sha256": "6c391d4d3a9d17f5ba3e00ea5e82382ad8ed6fe23035b3b4d788075a5ce22d4b"
+  },
+  {
+   "path": "layer_17_cold.bin",
+   "size": 256578560,
+   "sha256": "0422974f48da00c4fa21aafdd187d578dea40e63d82a10f872f7ae85eae219a4"
+  },
+  {
+   "path": "layer_17_packed.safetensors",
+   "size": 111155076,
+   "sha256": "9fe8bb235968629f6ad802f25a7925f02f272b5b1b8781aca58319f813f10476"
+  },
+  {
+   "path": "layer_18_cold.bin",
+   "size": 290411520,
+   "sha256": "c20701834dca4c5ab7f293d658a3bd4f2be85a54413b86f97ed165b61f449c54"
+  },
+  {
+   "path": "layer_18_packed.safetensors",
+   "size": 119618804,
+   "sha256": "1a31287e61389b7959feb3fb448785a6d02ca0d97b730455243d01f0c2cbfe1b"
+  },
+  {
+   "path": "layer_19_cold.bin",
+   "size": 325024256,
+   "sha256": "9f73bb6f73cb6c69912ac6d2858c1c10ed269917c1cb15b4f7909e56d8fe7f20"
+  },
+  {
+   "path": "layer_19_packed.safetensors",
+   "size": 81524476,
+   "sha256": "8df4ad2bae0a24734b6f876c4a734c22457a3a2fec80290bcf94130f022a0b40"
+  },
+  {
+   "path": "layer_20_cold.bin",
+   "size": 326345728,
+   "sha256": "50b9526c64d73f2a9cc39bc840852f96343b161eafad0dcee16f0df7ddde1aba"
+  },
+  {
+   "path": "layer_20_packed.safetensors",
+   "size": 118947896,
+   "sha256": "cf79288b6d50c7cc10207409c5cec84b1aac7982307dee735af59315db855c93"
+  },
+  {
+   "path": "layer_21_cold.bin",
+   "size": 310936576,
+   "sha256": "016fff355e74e8d7e8fe6deeff341d511380cbc1008520b3767fabfd7abc288d"
+  },
+  {
+   "path": "layer_21_packed.safetensors",
+   "size": 112966656,
+   "sha256": "9720e23709865abeca496c9c05a8be42b4ba022bc15846950437b47d338fa3c8"
+  },
+  {
+   "path": "layer_22_cold.bin",
+   "size": 323404800,
+   "sha256": "fe895667d83a5d4c7369ae3feeb5a55379a13ce4db3751b054a742659c36ce8c"
+  },
+  {
+   "path": "layer_22_packed.safetensors",
+   "size": 121933880,
+   "sha256": "244763bbb7070459d2cdaaa41f6dc4fbe373ccd33c45565f4bdebb05455d9c42"
+  },
+  {
+   "path": "layer_23_cold.bin",
+   "size": 281351168,
+   "sha256": "782cf234ba9d9f994797f245f719c38da6399640f724d84dba1e5f96582a4419"
+  },
+  {
+   "path": "layer_23_packed.safetensors",
+   "size": 115572448,
+   "sha256": "6105f6908fa18aeaf8143a11982289ce259acf8ffd26e634bffd8db2b7e2ca6a"
+  },
+  {
+   "path": "steering.safetensors",
+   "size": 121820328,
+   "sha256": "f1f4a72676063a9254a930dc6cfc74cd91df5867090a4729eae37b2ee43f0ff9"
+  }
+ ]
+}

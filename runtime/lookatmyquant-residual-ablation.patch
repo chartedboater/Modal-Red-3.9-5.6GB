@@ -1,0 +1,786 @@
+From f2ad30b8946bcca55606f142bfaef92f24cd6eb9 Mon Sep 17 00:00:00 2001
+From: lamq-ablation <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 23:47:30 +0000
+Subject: [PATCH] Add split.json residual-writer ablation
+ (residual-writer-projection-v1)
+
+A split model may declare `"ablation"` in split.json with an `ablation.safetensors`
+of unit directions (`embed.direction`, `layers.{i}.direction`). The MLX and Swift
+runtimes then remove that direction from each residual writer's output before its
+post-writer convolution / norm: the int8 embedding row (before the embedding norm),
+each layer's attention o_proj output and routed-expert sum, and the layer-18
+flash-memory delta. This equals merging a rank-1 directional-ablation LoRA
+(W' = (I - d d^T) W) into the quantized weights without re-quantizing them.
+
+- runtime_mlx: new inkling/ablation.py; slow and fast decoder paths, split MoE fused
+  path, SplitInt8Embed and the L18 tap apply it; `lamq info` reports it; `lamq serve`
+  falls back to single-stream (the continuous-batching path has no split support).
+- runtime_swift: new InklingAblation.swift; manifest field, Int8 embed, decoder
+  layer and L18 tap apply it; logs the active ablation at load.
+- runtime_mlx/test_inkling_ablation.py: CPU-only unit tests.
+
+Models without an `ablation` entry are unaffected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UxZy8UKkq1qF9QxMCH2nas
+---
+ runtime_mlx/inkling/ablation.py               | 105 ++++++++++++
+ runtime_mlx/inkling/model.py                  |  40 ++++-
+ runtime_mlx/inkling/split.py                  |  15 +-
+ runtime_mlx/runtime.py                        |   2 +
+ runtime_mlx/server.py                         |   3 +
+ runtime_mlx/test_inkling_ablation.py          | 150 ++++++++++++++++++
+ .../LookAtMyQuantInkling/Inkling.swift        |  46 +++++-
+ .../InklingAblation.swift                     |  91 +++++++++++
+ .../LookAtMyQuantInkling/InklingSplit.swift   |  16 +-
+ 9 files changed, 454 insertions(+), 14 deletions(-)
+ create mode 100644 runtime_mlx/inkling/ablation.py
+ create mode 100644 runtime_mlx/test_inkling_ablation.py
+ create mode 100644 runtime_swift/Sources/LookAtMyQuantInkling/InklingAblation.swift
+
+diff --git a/runtime_mlx/inkling/ablation.py b/runtime_mlx/inkling/ablation.py
+new file mode 100644
+index 0000000..9c1859c
+--- /dev/null
++++ b/runtime_mlx/inkling/ablation.py
+@@ -0,0 +1,105 @@
++"""Residual-writer directional ablation for packed Inkling-2-Mini split models (MLX).
++
++A split model may declare, in `split.json`:
++
++    "ablation": {
++        "format": "residual-writer-projection-v1",
++        "file": "ablation.safetensors",
++        "sites": ["embed", "attn_out", "moe_out", "l18_out"]
++    }
++
++`ablation.safetensors` holds float32 unit vectors `embed.direction` `[H]` and `layers.{i}.direction` `[H]`.
++At every listed site the writer's output `y` (taken before the post-writer short convolution, exactly where a
++weight edit would land) becomes `y - d (d . y)`:
++
++- `embed`:    the dequantized int8 embedding row, before the embedding RMSNorm (`E' = E (I - d d^T)`).
++- `attn_out`: layer i's attention `o_proj` output, before `post_attention_convolution`.
++- `moe_out`:  layer i's routed-expert weighted sum, before `post_mlp_convolution`.
++- `l18_out`:  the Stage-2 layer-18 flash-memory residual delta (`out - h`), using layer 18's direction.
++
++For a writer `W` this equals merging the rank-1 edit `W' = (I - d d^T) W` (directional ablation, as in a rank-1
++"abliteration" LoRA with `lora_b = d`, `lora_a = -W^T d`) into the stored quantized weights, without re-quantizing
++anything: every packed weight file stays byte-identical and only the projection is added at run time.
++"""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++from typing import Any
++
++import mlx.core as mx
++import numpy as np
++
++FORMAT = "residual-writer-projection-v1"
++SITES = ("embed", "attn_out", "moe_out", "l18_out")
++_UNIT_TOL = 1e-3
++
++
++def project_out(x: mx.array, d: mx.array) -> mx.array:
++    """`x - d (d . x)` along the last axis, computed in float32 and returned in `x`'s dtype."""
++    xf = x.astype(mx.float32)
++    return (xf - (xf @ d)[..., None] * d).astype(x.dtype)
++
++
++class ResidualAblation:
++    """Unit directions removed from residual-stream writers, loaded from a split model's `ablation` entry."""
++
++    def __init__(self, directory: str | Path, spec: dict[str, Any], num_layers: int, hidden_size: int, l18_layer: int | None = None):
++        fmt = spec.get("format")
++        if fmt != FORMAT:
++            raise ValueError(f"unsupported ablation format {fmt!r} (this runtime supports {FORMAT!r})")
++        sites = list(spec.get("sites", []))
++        unknown = sorted(set(sites) - set(SITES))
++        if unknown or not sites:
++            raise ValueError(f"ablation sites must be a non-empty subset of {SITES}, got {sites}")
++        self.sites = frozenset(sites)
++        self.format = fmt
++        path = Path(directory) / str(spec["file"])
++        raw = mx.load(str(path))
++
++        def _vec(key: str) -> mx.array:
++            if key not in raw:
++                raise ValueError(f"{path.name} is missing {key}")
++            v = raw[key].astype(mx.float32).reshape(-1)
++            if v.shape[0] != hidden_size:
++                raise ValueError(f"{key} has {v.shape[0]} values, expected hidden size {hidden_size}")
++            norm = float(np.linalg.norm(np.array(v, dtype=np.float64)))
++            if abs(norm - 1.0) > _UNIT_TOL:
++                raise ValueError(f"{key} must be a unit vector (norm {norm:.6f})")
++            return v
++
++        self.embed: mx.array | None = _vec("embed.direction") if "embed" in self.sites else None
++        self.layers: list[mx.array | None] = [None] * num_layers
++        if self.sites & {"attn_out", "moe_out"}:
++            wanted: list[int] = list(range(num_layers))
++        elif "l18_out" in self.sites and l18_layer is not None:
++            wanted = [l18_layer]
++        else:
++            wanted = []
++        for i in wanted:
++            self.layers[i] = _vec(f"layers.{i}.direction")
++        mx.eval([v for v in [self.embed, *self.layers] if v is not None])
++
++    def direction(self, site: str, layer: int | None = None) -> mx.array | None:
++        """The direction to remove at `site` (and `layer`, for per-layer sites), or None when the site is off."""
++        if site not in self.sites:
++            return None
++        if site == "embed":
++            return self.embed
++        if layer is None or not (0 <= layer < len(self.layers)):
++            return None
++        return self.layers[layer]
++
++    def summary(self) -> str:
++        n = sum(v is not None for v in self.layers) + (self.embed is not None)
++        return f"{self.format}: {n} directions, sites {', '.join(s for s in SITES if s in self.sites)}"
++
++
++def load_ablation(directory: str | Path, manifest: dict[str, Any] | None, num_layers: int, hidden_size: int, l18_layer: int | None = None, *, quiet: bool = False) -> ResidualAblation | None:
++    """Build the `ResidualAblation` a split manifest declares, or None when it declares none."""
++    if not manifest or manifest.get("ablation") is None:
++        return None
++    abl = ResidualAblation(directory, manifest["ablation"], num_layers, hidden_size, l18_layer=l18_layer)
++    if not quiet:
++        print(f"lamq: residual ablation active ({abl.summary()})", file=sys.stderr)
++    return abl
+diff --git a/runtime_mlx/inkling/model.py b/runtime_mlx/inkling/model.py
+index 82e9632..2031a17 100644
+--- a/runtime_mlx/inkling/model.py
++++ b/runtime_mlx/inkling/model.py
+@@ -72,6 +72,7 @@ from .kernels import (
+     trellis_matvec,
+     trellis_moe_grouped,
+ )
++from .ablation import ResidualAblation, load_ablation, project_out
+ from .split import (
+     L18FlashMemory,
+     L18State,
+@@ -1648,10 +1649,14 @@ class PackedDecoderLayer:
+         fast_luts: dict[str, mx.array] | None,
+         st: dict[str, mx.array],
+         split: SplitStore | None = None,
++        ablation: ResidualAblation | None = None,
+     ):
+         self.layer_idx = layer_idx
+         self.cfg = cfg
+         self._fast = cfg.use_fast_metal and fast_luts is not None
++        # Residual ablation: directions removed from this layer's attention output and routed-expert sum.
++        self.ablate_attn = ablation.direction("attn_out", layer_idx) if ablation is not None else None
++        self.ablate_moe = ablation.direction("moe_out", layer_idx) if ablation is not None else None
+         self.is_sliding = layer_idx in cfg.local_layer_ids
+         self.is_loop = cfg.loop_start <= layer_idx < cfg.loop_end
+         self.is_block_boundary = (layer_idx % cfg.n_layers_per_attn_res_block) == 0
+@@ -1771,6 +1776,10 @@ class PackedDecoderLayer:
+                 st[p + "mlp.gate.e_score_correction_bias"],
+                 cfg,
+             )
++        if self.ablate_moe is not None:
++            if not isinstance(self.moe, SplitPackedMoE):
++                raise NotImplementedError("residual ablation of the expert sum needs a split model (split.json)")
++            self.moe.ablate_dir = self.ablate_moe
+ 
+     def forward_fast(
+         self,
+@@ -1908,6 +1917,8 @@ class PackedDecoderLayer:
+         o_out = self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
+         if self.o_out_rot is not None:
+             o_out = rht_out_2304_1d_fast(o_out, self.o_out_rot) if o_out.shape[-1] == 2304 else rht_apply_out(o_out, self.o_out_rot)
++        if self.ablate_attn is not None:
++            o_out = project_out(o_out, self.ablate_attn)
+         pa_prev = cache.get_conv_prev(cache_slot, 2, 2304)
+         if self.is_block_boundary:
+             h_post, new_pa = short_conv4_res_fused(pa_prev, o_out, self.post_attn_conv_w, T, 2304, residual=None, tree_lag=tree_lag)
+@@ -2020,6 +2031,8 @@ class PackedDecoderLayer:
+ 
+         gate = mx.sigmoid(self.o_gate(q_in))
+         attn_out = self.o_lin(attn_out * gate)
++        if self.ablate_attn is not None:
++            attn_out = project_out(attn_out, self.ablate_attn)
+         attn_out = short_conv(attn_out, self.post_attn_conv_w, cache, cache_slot, 2)
+ 
+         if self.is_block_boundary:
+@@ -2037,6 +2050,8 @@ class PackedDecoderLayer:
+         h_mlp = rms_norm(h_mlp, self.post_attn_ln, cfg.rms_norm_eps)
+ 
+         mlp_out = self.moe(h_mlp)
++        if self.ablate_moe is not None:
++            mlp_out = project_out(mlp_out, self.ablate_moe)
+         mlp_out = short_conv(mlp_out, self.post_mlp_conv_w, cache, cache_slot, 3)
+         return residual + mlp_out
+ 
+@@ -2058,16 +2073,25 @@ class Inkling2LoopPackedMLX:
+         self.st = st_raw
+ 
+         self.split: SplitStore | None = SplitStore(self.packed_dir) if (self.packed_dir / "split.json").exists() else None
++        self.ablation: ResidualAblation | None = None
++        self.ablate_l18: mx.array | None = None
+         if self.split is not None:
++            l18_cfg = self.split.manifest.get("l18")
++            self.ablation = load_ablation(
++                self.packed_dir, self.split.manifest, self.cfg.num_hidden_layers, self.cfg.hidden_size,
++                l18_layer=int(l18_cfg["layer_idx"]) if l18_cfg is not None else None,
++            )
+             self.embed = SplitInt8Embed(
+                 self.packed_dir, self.split.manifest["embed"],
+                 self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps,
++                ablate_dir=self.ablation.direction("embed") if self.ablation is not None else None,
+             )
+-            l18_cfg = self.split.manifest.get("l18")
+             self.l18_memory: L18FlashMemory | None = (
+                 L18FlashMemory(self.packed_dir, l18_cfg, self.cfg.hidden_size, store=self.split)
+                 if l18_cfg is not None else None
+             )
++            if self.ablation is not None and self.l18_memory is not None:
++                self.ablate_l18 = self.ablation.direction("l18_out", self.l18_memory.layer_idx)
+         else:
+             self.embed = PackedEmbed(self.packed_dir, self.luts, self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps)
+             self.l18_memory = None
+@@ -2075,7 +2099,7 @@ class Inkling2LoopPackedMLX:
+         self.final_norm_w = self.st["model.norm.weight"].astype(mx.float32)
+         self.message_in_q = self.st["model.message_input.query"].astype(mx.float32)
+         self.layers = [
+-            PackedDecoderLayer(i, self.cfg, self.packed_dir, self.luts, self.fast_luts, self.st, split=self.split)
++            PackedDecoderLayer(i, self.cfg, self.packed_dir, self.luts, self.fast_luts, self.st, split=self.split, ablation=self.ablation)
+             for i in range(self.cfg.num_hidden_layers)
+         ]
+         self.lm_head = PackedLMHead(self.packed_dir, self.luts, self.fast_luts, self.cfg.final_logit_softcapping, self.cfg.hidden_size)
+@@ -2120,6 +2144,14 @@ class Inkling2LoopPackedMLX:
+             return False
+         return True
+ 
++    def _apply_l18(self, h: mx.array, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache) -> mx.array:
++        """Run the L18 flash-memory tap; with residual ablation, remove layer 18's direction from its delta."""
++        out = self.l18_memory(h, input_ids, cache)
++        if self.ablate_l18 is None:
++            return out
++        hf = h.astype(mx.float32)
++        return (hf + project_out(out.astype(mx.float32) - hf, self.ablate_l18)).astype(out.dtype)
++
+     def make_cache(self) -> Inkling2Cache:
+         c = Inkling2Cache(self.cfg)
+         if self.l18_memory is not None:
+@@ -2236,7 +2268,7 @@ class Inkling2LoopPackedMLX:
+             L = self.layers[i]
+             new_h = L.forward_fast(h, blocks_cat, n_blocks, q_pos0, T, cache, i, messages=None, tree_spec=tree_spec)
+             if self._use_l18_memory() and i == self.l18_memory.layer_idx:
+-                new_h = self.l18_memory(new_h, input_ids, cache)
++                new_h = self._apply_l18(new_h, input_ids, cache)
+             if L.is_block_boundary:
+                 blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
+                 n_blocks += 1
+@@ -2359,7 +2391,7 @@ class Inkling2LoopPackedMLX:
+             L = self.layers[i]
+             new_h = L(h, block_states, position_ids, cache, i, messages=None)
+             if self._use_l18_memory() and i == self.l18_memory.layer_idx:
+-                new_h = self.l18_memory(new_h, input_ids, cache)
++                new_h = self._apply_l18(new_h, input_ids, cache)
+             if L.is_block_boundary:
+                 block_states = block_states + [h.astype(mx.float32)]
+             h = new_h
+diff --git a/runtime_mlx/inkling/split.py b/runtime_mlx/inkling/split.py
+index 1fe2330..aec6e11 100644
+--- a/runtime_mlx/inkling/split.py
++++ b/runtime_mlx/inkling/split.py
+@@ -24,6 +24,7 @@ from typing import Any
+ import mlx.core as mx
+ import numpy as np
+ 
++from .ablation import project_out
+ from .fast_kernels import short_conv4_res_fused
+ from .kernels import (
+     HASH_MULT_U32,
+@@ -311,7 +312,8 @@ class SplitStore:
+ class SplitInt8Embed:
+     """Memory-mapped symmetric int8 + float16 row-scaled embedding table + embed RMSNorm."""
+ 
+-    def __init__(self, directory: Path, embed_info: dict[str, Any], embed_norm_w: mx.array, eps: float):
++    def __init__(self, directory: Path, embed_info: dict[str, Any], embed_norm_w: mx.array, eps: float, ablate_dir: mx.array | None = None):
++        self.ablate_dir = ablate_dir
+         self.rows = int(embed_info["rows"])
+         self.dim = int(embed_info["dim"])
+         self.scales_offset = int(embed_info["scales_offset"])
+@@ -338,8 +340,10 @@ class SplitInt8Embed:
+ 
+     def __call__(self, input_ids: list[int] | np.ndarray | mx.array) -> mx.array:
+         ids = np.array(input_ids, dtype=np.int64).reshape(-1) if isinstance(input_ids, mx.array) else np.asarray(input_ids, dtype=np.int64).reshape(-1)
+-        x = self._q[ids].astype(np.float32) * self._scales[ids].astype(np.float32)[:, None]
+-        return mx.fast.rms_norm(mx.array(x)[None, :, :], self.embed_norm_w, self.eps)
++        x = mx.array(self._q[ids].astype(np.float32) * self._scales[ids].astype(np.float32)[:, None])
++        if self.ablate_dir is not None:
++            x = project_out(x, self.ablate_dir)
++        return mx.fast.rms_norm(x[None, :, :], self.embed_norm_w, self.eps)
+ 
+ 
+ class SplitPackedMoE:
+@@ -359,6 +363,9 @@ class SplitPackedMoE:
+         self.cfg = cfg
+         self.store = store
+         self.experts: list[dict[str, Any]] = store.manifest["layers"][layer_idx]["experts"]
++        # Optional residual ablation direction for the routed-expert sum (set by the decoder layer); applied in
++        # `forward_fast_fused_prerot` before the post-MLP conv. The slow path applies it in the decoder layer.
++        self.ablate_dir: mx.array | None = None
+         self.set_router(router_w, router_bias, apply_bias_delta=True)
+ 
+         self.gu_signs_in = mx.array(arrays["gu_signs_in"]).astype(mx.float32)
+@@ -639,6 +646,8 @@ class SplitPackedMoE:
+         tree_lag: mx.array | None = None,
+     ) -> mx.array:
+         mlp_out = self._forward_flat(h_mlp_f16.astype(mx.float32), x_rot_pre=x_rot_gu_f16)
++        if self.ablate_dir is not None:
++            mlp_out = project_out(mlp_out, self.ablate_dir)
+         prev = cache.get_conv_prev(cache_slot, 3, self.cfg.hidden_size)
+         out, new_prev = short_conv4_res_fused(
+             prev, mlp_out, post_mlp_conv_w, T, self.cfg.hidden_size, residual=residual, tree_lag=tree_lag,
+diff --git a/runtime_mlx/runtime.py b/runtime_mlx/runtime.py
+index da22040..1a10497 100644
+--- a/runtime_mlx/runtime.py
++++ b/runtime_mlx/runtime.py
+@@ -139,6 +139,8 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
+             info["kept_bytes"] = sp.get("kept_bytes")
+             info["cold_bytes"] = sp.get("cold_bytes")
+             info["has_l18_memory"] = sp.get("l18") is not None
++            abl = sp.get("ablation")
++            info["ablation"] = None if abl is None else {"format": abl.get("format"), "sites": abl.get("sites")}
+             info["has_dual_routers"] = sp.get("dual_routers") is not None
+     else:
+         meta = json.loads((directory / "lamq.json").read_text())
+diff --git a/runtime_mlx/server.py b/runtime_mlx/server.py
+index c6d90c5..dc6280a 100644
+--- a/runtime_mlx/server.py
++++ b/runtime_mlx/server.py
+@@ -764,6 +764,9 @@ class Engine:
+         if req_max_batch > 1 and cache_dir:
+             log("note: falling back to --max-batch 1 because --prompt-cache-dir is active")
+             req_max_batch = 1
++        if req_max_batch > 1 and getattr(self.m, "ablation", None) is not None:
++            log("note: falling back to --max-batch 1 because the model declares a residual ablation (split.json)")
++            req_max_batch = 1
+         if req_max_batch > 1 and self.m.cfg.use_fast_metal:
+             self.prompt_cache = None
+             allow_pfx = (
+diff --git a/runtime_mlx/test_inkling_ablation.py b/runtime_mlx/test_inkling_ablation.py
+new file mode 100644
+index 0000000..7cb61b6
+--- /dev/null
++++ b/runtime_mlx/test_inkling_ablation.py
+@@ -0,0 +1,150 @@
++"""Unit tests for split.json residual-writer ablation (`runtime_mlx/inkling/ablation.py`); CPU-only, no weights needed.
++
++    python -m unittest runtime_mlx.test_inkling_ablation
++"""
++from __future__ import annotations
++
++import json
++import tempfile
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++
++import mlx.core as mx
++import numpy as np
++
++from runtime_mlx.inkling.ablation import FORMAT, ResidualAblation, load_ablation, project_out
++from runtime_mlx.inkling.model import Inkling2LoopPackedMLX
++from runtime_mlx.inkling.split import SplitInt8Embed
++
++H = 2304
++
++
++def _unit(rng: np.random.Generator, n: int = H) -> np.ndarray:
++    v = rng.normal(size=n)
++    return (v / np.linalg.norm(v)).astype(np.float32)
++
++
++def _write_ablation(d: Path, vecs: dict[str, np.ndarray]) -> None:
++    mx.save_safetensors(str(d / "ablation.safetensors"), {k: mx.array(v) for k, v in vecs.items()})
++
++
++def _spec(sites=("embed", "attn_out", "moe_out", "l18_out")) -> dict:
++    return {"format": FORMAT, "file": "ablation.safetensors", "sites": list(sites)}
++
++
++class ProjectOutTest(unittest.TestCase):
++    def test_equals_rank1_lora_merge(self) -> None:
++        """y - d(d.y) on W x equals (W + d a^T) x with the abliteration LoRA a = -W^T d."""
++        rng = np.random.default_rng(0)
++        W = rng.normal(size=(H, 1152)).astype(np.float64) / 30.0
++        d = _unit(rng).astype(np.float64)
++        x = rng.normal(size=(5, 1152))
++        merged = x @ (W + np.outer(d, -W.T @ d)).T
++        got = np.array(project_out(mx.array((x @ W.T).astype(np.float32)), mx.array(d.astype(np.float32))))
++        np.testing.assert_allclose(got, merged, rtol=0, atol=2e-4 * np.abs(merged).max())
++        self.assertLess(np.abs(got @ d).max(), 1e-4 * np.abs(merged).max())
++
++    def test_dtype_and_rank(self) -> None:
++        rng = np.random.default_rng(1)
++        d = mx.array(_unit(rng))
++        y16 = mx.array(rng.normal(size=(1, 3, H)).astype(np.float16))
++        out = project_out(y16, d)
++        self.assertEqual(out.dtype, mx.float16)
++        self.assertEqual(out.shape, (1, 3, H))
++        self.assertLess(float(mx.abs(out.astype(mx.float32) @ d).max()), 5e-2)
++
++
++class LoadTest(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = tempfile.TemporaryDirectory()
++        self.dir = Path(self.tmp.name)
++        rng = np.random.default_rng(2)
++        self.vecs = {"embed.direction": _unit(rng)} | {f"layers.{i}.direction": _unit(rng) for i in range(24)}
++        _write_ablation(self.dir, self.vecs)
++
++    def tearDown(self) -> None:
++        self.tmp.cleanup()
++
++    def test_full_spec(self) -> None:
++        abl = ResidualAblation(self.dir, _spec(), 24, H, l18_layer=18)
++        np.testing.assert_array_equal(np.array(abl.direction("embed")), self.vecs["embed.direction"])
++        for i in range(24):
++            np.testing.assert_array_equal(np.array(abl.direction("attn_out", i)), self.vecs[f"layers.{i}.direction"])
++            np.testing.assert_array_equal(np.array(abl.direction("moe_out", i)), self.vecs[f"layers.{i}.direction"])
++        np.testing.assert_array_equal(np.array(abl.direction("l18_out", 18)), self.vecs["layers.18.direction"])
++        self.assertIn("25 directions", abl.summary())
++
++    def test_site_subset(self) -> None:
++        abl = ResidualAblation(self.dir, _spec(("l18_out",)), 24, H, l18_layer=18)
++        self.assertIsNone(abl.direction("embed"))
++        self.assertIsNone(abl.direction("attn_out", 3))
++        self.assertIsNotNone(abl.direction("l18_out", 18))
++        self.assertEqual(sum(v is not None for v in abl.layers), 1)
++
++    def test_rejects_bad_specs(self) -> None:
++        with self.assertRaises(ValueError):
++            ResidualAblation(self.dir, {**_spec(), "format": "something-else"}, 24, H)
++        with self.assertRaises(ValueError):
++            ResidualAblation(self.dir, _spec(("embed", "lm_head")), 24, H)
++        with self.assertRaises(ValueError):
++            ResidualAblation(self.dir, _spec(()), 24, H)
++        with self.assertRaises(ValueError):
++            ResidualAblation(self.dir, _spec(), 24, 1024)  # wrong hidden size
++        bad = dict(self.vecs)
++        bad["layers.5.direction"] = bad["layers.5.direction"] * 2.0
++        _write_ablation(self.dir, bad)
++        with self.assertRaises(ValueError):
++            ResidualAblation(self.dir, _spec(), 24, H)
++        del bad["layers.5.direction"]
++        _write_ablation(self.dir, bad)
++        with self.assertRaises(ValueError):
++            ResidualAblation(self.dir, _spec(), 24, H)
++
++    def test_manifest_without_ablation(self) -> None:
++        self.assertIsNone(load_ablation(self.dir, {"format": "inkling2-split-v2"}, 24, H))
++        self.assertIsNone(load_ablation(self.dir, None, 24, H))
++        self.assertIsNotNone(load_ablation(self.dir, {"ablation": _spec()}, 24, H, quiet=True))
++
++
++class SiteTest(unittest.TestCase):
++    def test_int8_embed_projects_before_norm(self) -> None:
++        rng = np.random.default_rng(3)
++        rows = 7
++        table = rng.normal(size=(rows, H)).astype(np.float32)
++        scales = (np.abs(table).max(axis=1) / 127.0).astype(np.float16)
++        q = np.clip(np.round(table / scales.astype(np.float32)[:, None]), -127, 127).astype(np.int8)
++        d = _unit(rng)
++        with tempfile.TemporaryDirectory() as t:
++            p = Path(t) / "embed_int8.bin"
++            p.write_bytes(q.tobytes() + scales.astype("<f2").tobytes())
++            info = {"file": "embed_int8.bin", "rows": rows, "dim": H, "scales_offset": rows * H}
++            w = mx.ones((H,))
++            plain = SplitInt8Embed(Path(t), info, w, 1e-6)
++            abl = SplitInt8Embed(Path(t), info, w, 1e-6, ablate_dir=mx.array(d))
++            ids = [0, 3, 6, 3]
++            e = q[ids].astype(np.float64) * scales[ids].astype(np.float64)[:, None]
++            e_proj = e - np.outer(e @ d, d)
++            ref = e_proj / np.sqrt((e_proj ** 2).mean(axis=1, keepdims=True) + 1e-6)
++            got = np.array(abl(ids))[0]
++            np.testing.assert_allclose(got, ref, atol=1e-4)
++            self.assertLess(np.abs(got @ d).max(), 1e-3)
++            self.assertGreater(np.abs(np.array(plain(ids))[0] @ d).max(), 1e-2)
++            plain.close()
++            abl.close()
++
++    def test_l18_delta_projection(self) -> None:
++        rng = np.random.default_rng(4)
++        d = mx.array(_unit(rng))
++        h = mx.array(rng.normal(size=(1, 4, H)).astype(np.float32))
++        delta = mx.array(rng.normal(size=(1, 4, H)).astype(np.float32))
++        fake = SimpleNamespace(l18_memory=lambda hh, ids, cache: hh + delta, ablate_l18=d)
++        out = Inkling2LoopPackedMLX._apply_l18(fake, h, [1, 2, 3, 4], None)
++        exp = h + project_out(delta, d)
++        np.testing.assert_allclose(np.array(out), np.array(exp), atol=1e-5)
++        fake_off = SimpleNamespace(l18_memory=lambda hh, ids, cache: hh + delta, ablate_l18=None)
++        np.testing.assert_array_equal(np.array(Inkling2LoopPackedMLX._apply_l18(fake_off, h, [1], None)), np.array(h + delta))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/runtime_swift/Sources/LookAtMyQuantInkling/Inkling.swift b/runtime_swift/Sources/LookAtMyQuantInkling/Inkling.swift
+index 840994d..d63fdd4 100644
+--- a/runtime_swift/Sources/LookAtMyQuantInkling/Inkling.swift
++++ b/runtime_swift/Sources/LookAtMyQuantInkling/Inkling.swift
+@@ -995,10 +995,18 @@ final class InklingDecoderLayer {
+     private let mlpMsgGate: (MLXArray, MLXArray, MLXArray)?
+ 
+     let moe: any InklingMoELayer
+-
+-    init(layerIdx: Int, cfg: Inkling2Config, dir: URL, luts: [String: MLXArray], st: [String: MLXArray], split: InklingSplitStore? = nil) throws {
++    /// Residual ablation directions for this layer's attention output and routed-expert sum (nil when off).
++    private let attnAblate: MLXArray?
++    private let moeAblate: MLXArray?
++
++    init(
++        layerIdx: Int, cfg: Inkling2Config, dir: URL, luts: [String: MLXArray], st: [String: MLXArray],
++        split: InklingSplitStore? = nil, ablation: InklingResidualAblation? = nil
++    ) throws {
+         self.layerIdx = layerIdx
+         self.cfg = cfg
++        attnAblate = ablation?.direction(site: "attn_out", layer: layerIdx)
++        moeAblate = ablation?.direction(site: "moe_out", layer: layerIdx)
+         isSliding = cfg.localLayerIds.contains(layerIdx)
+         isLoop = layerIdx >= cfg.loopStart && layerIdx < cfg.loopEnd
+         isBlockBoundary = (layerIdx % cfg.nLayersPerAttnResBlock) == 0
+@@ -1089,7 +1097,7 @@ final class InklingDecoderLayer {
+     var allArrays: [MLXArray] {
+         var out = qLin.allArrays + kLin.allArrays + vLin.allArrays + oLin.allArrays + oGate.allArrays + relLin.allArrays
+         out += [mlpInQ, postAttnLn, qScale, relScale, relProj, sinkW, postAttnConvW, postMlpConvW]
+-        out += [attnInQ, inLn, qInLn, kInLn, vInLn, kConvW, vConvW, kDynSt, kDynPr, vDynSt, vDynPr].compactMap { $0 }
++        out += [attnInQ, inLn, qInLn, kInLn, vInLn, kConvW, vConvW, kDynSt, kDynPr, vDynSt, vDynPr, attnAblate, moeAblate].compactMap { $0 }
+         for g in [qMsgGate, kMsgGate, vMsgGate, mlpMsgGate].compactMap({ $0 }) {
+             out += [g.0, g.1, g.2]
+         }
+@@ -1251,6 +1259,7 @@ final class InklingDecoderLayer {
+ 
+         let gate = sigmoid(oGate(qIn))
+         attnOut = oLin(attnOut * gate)
++        if let d = attnAblate { attnOut = InklingResidualAblation.projectOut(attnOut, d) }
+         attnOut = shortConv(attnOut, wKc: postAttnConvW, cache: cache, slot: cacheSlot, convIdx: 2)
+ 
+         let localBlocks: [MLXArray]
+@@ -1273,6 +1282,7 @@ final class InklingDecoderLayer {
+         hMlp = InklingOps.rmsNorm(hMlp, weight: postAttnLn, eps: cfg.rmsNormEps)
+ 
+         var mlpOut = moe(hMlp)
++        if let d = moeAblate { mlpOut = InklingResidualAblation.projectOut(mlpOut, d) }
+         mlpOut = shortConv(mlpOut, wKc: postMlpConvW, cache: cache, slot: cacheSlot, convIdx: 3)
+         return residual + mlpOut
+     }
+@@ -1285,6 +1295,9 @@ public final class Inkling2Model {
+     public let split: InklingSplitStore?
+     /// Optional Stage-2 L18 flash memory tap (1M-slot PKM + EB-KLTree).
+     public let l18Memory: InklingL18FlashMemory?
++    /// Optional residual-writer ablation declared by `split.json` (nil for models that declare none).
++    public let ablation: InklingResidualAblation?
++    private let l18Ablate: MLXArray?
+     private let prefillChunk: Int
+     let lmHead: InklingPackedLMHead
+     private let finalInQ: MLXArray
+@@ -1313,13 +1326,31 @@ public final class Inkling2Model {
+         } else {
+             l18Memory = nil
+         }
++        let localAblation: InklingResidualAblation?
++        if let store, let spec = store.manifest.ablation {
++            let abl = try InklingResidualAblation(
++                directory: directory, spec: spec, numLayers: localCfg.numHiddenLayers,
++                hiddenSize: localCfg.hiddenSize, l18Layer: store.manifest.l18?.layer_idx
++            )
++            FileHandle.standardError.write(Data("lamq: residual ablation active (\(abl.summary))\n".utf8))
++            localAblation = abl
++        } else {
++            localAblation = nil
++        }
++        ablation = localAblation
++        if let abl = localAblation, let l18Info = store?.manifest.l18 {
++            l18Ablate = abl.direction(site: "l18_out", layer: l18Info.layer_idx)
++        } else {
++            l18Ablate = nil
++        }
+         // Split builds stream cold experts one at a time in prefill, so a 64-token chunk uses <25 MB activation RAM
+         // while avoiding repeated cache thrashing across the 48 layer visits.
+         prefillChunk = InklingSplitStore.prefillChunkOverride ?? (store == nil ? 16 : 64)
+         if let store {
+             embed = try InklingInt8Embed(
+                 directory: directory, info: store.manifest.embed,
+-                embedNormW: st["model.embed_tokens.embed_norm.weight"]!, eps: localCfg.rmsNormEps
++                embedNormW: st["model.embed_tokens.embed_norm.weight"]!, eps: localCfg.rmsNormEps,
++                ablateDirection: localAblation?.direction(site: "embed")
+             )
+         } else {
+             embed = try InklingPackedEmbed(
+@@ -1338,7 +1369,7 @@ public final class Inkling2Model {
+         builtLayers.reserveCapacity(localCfg.numHiddenLayers)
+         for i in 0 ..< localCfg.numHiddenLayers {
+             let layer = try autoreleasepool {
+-                try InklingDecoderLayer(layerIdx: i, cfg: localCfg, dir: directory, luts: lutsRaw, st: st, split: store)
++                try InklingDecoderLayer(layerIdx: i, cfg: localCfg, dir: directory, luts: lutsRaw, st: st, split: store, ablation: localAblation)
+             }
+             eval(layer.allArrays)
+             Memory.clearCache()
+@@ -1538,7 +1569,12 @@ public final class Inkling2Model {
+             var newH = L(h, blockStates: blockStates, positionIds: positionIds, cache: cache, cacheSlot: i)
+             if let l18Memory, let store = split, i == l18Memory.layerIdx, !store.bypassL18(for: store.activeRouterMode) {
+                 if cache.l18State == nil { cache.l18State = InklingL18State(hiddenSize: cfg.hiddenSize) }
++                let beforeL18 = newH
+                 newH = l18Memory(newH, inputIds: inputIds, state: cache.l18State!, store: store)
++                if let d = l18Ablate {
++                    let hf = beforeL18.asType(.float32)
++                    newH = (hf + InklingResidualAblation.projectOut(newH.asType(.float32) - hf, d)).asType(newH.dtype)
++                }
+             }
+             if L.isBlockBoundary { blockStates.append(h.asType(.float32)) }
+             h = newH
+diff --git a/runtime_swift/Sources/LookAtMyQuantInkling/InklingAblation.swift b/runtime_swift/Sources/LookAtMyQuantInkling/InklingAblation.swift
+new file mode 100644
+index 0000000..f7b4286
+--- /dev/null
++++ b/runtime_swift/Sources/LookAtMyQuantInkling/InklingAblation.swift
+@@ -0,0 +1,91 @@
++import Foundation
++import MLX
++
++/// Residual-writer directional ablation declared by a split model's `split.json` (`"ablation"`, format
++/// `residual-writer-projection-v1`).
++///
++/// `ablation.safetensors` holds float32 unit vectors `embed.direction` `[H]` and `layers.{i}.direction` `[H]`. At each
++/// listed site the writer's output `y` (before the post-writer short convolution) becomes `y - d (d · y)`:
++/// `embed` (dequantized int8 row, before the embedding RMSNorm), `attn_out` (layer i's `o_proj` output, before
++/// `post_attention_convolution`), `moe_out` (layer i's routed-expert sum, before `post_mlp_convolution`) and `l18_out`
++/// (the layer-18 flash-memory delta). For a writer `W` this equals merging `W' = (I - d dᵀ) W` into its quantized
++/// weights without re-quantizing anything.
++public final class InklingResidualAblation {
++    public static let format = "residual-writer-projection-v1"
++    public static let knownSites: Set<String> = ["embed", "attn_out", "moe_out", "l18_out"]
++
++    public let sites: Set<String>
++    let embedDirection: MLXArray?
++    let layerDirections: [MLXArray?]
++
++    public init(directory: URL, spec: InklingSplitManifest.Ablation, numLayers: Int, hiddenSize: Int, l18Layer: Int?) throws {
++        guard spec.format == Self.format else {
++            throw NSError(domain: "InklingResidualAblation", code: 1, userInfo: [
++                NSLocalizedDescriptionKey: "unsupported ablation format \(spec.format) (this runtime supports \(Self.format))",
++            ])
++        }
++        let siteSet = Set(spec.sites)
++        guard !siteSet.isEmpty, siteSet.isSubset(of: Self.knownSites) else {
++            throw NSError(domain: "InklingResidualAblation", code: 2, userInfo: [
++                NSLocalizedDescriptionKey: "ablation sites must be a non-empty subset of \(Self.knownSites.sorted()), got \(spec.sites)",
++            ])
++        }
++        sites = siteSet
++        let raw = try loadArrays(url: directory.appending(path: spec.file))
++
++        func vec(_ key: String) throws -> MLXArray {
++            guard let a = raw[key] else {
++                throw NSError(domain: "InklingResidualAblation", code: 3, userInfo: [NSLocalizedDescriptionKey: "\(spec.file) is missing \(key)"])
++            }
++            let v = a.asType(.float32).reshaped(-1)
++            guard v.dim(0) == hiddenSize else {
++                throw NSError(domain: "InklingResidualAblation", code: 4, userInfo: [
++                    NSLocalizedDescriptionKey: "\(key) has \(v.dim(0)) values, expected hidden size \(hiddenSize)",
++                ])
++            }
++            eval(v)
++            let norm = Float(v.asArray(Float.self).reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot())
++            guard abs(norm - 1) <= 1e-3 else {
++                throw NSError(domain: "InklingResidualAblation", code: 5, userInfo: [
++                    NSLocalizedDescriptionKey: "\(key) must be a unit vector (norm \(norm))",
++                ])
++            }
++            return v
++        }
++
++        embedDirection = try siteSet.contains("embed") ? vec("embed.direction") : nil
++        var dirs = [MLXArray?](repeating: nil, count: numLayers)
++        let wanted: [Int]
++        if !siteSet.isDisjoint(with: ["attn_out", "moe_out"]) {
++            wanted = Array(0 ..< numLayers)
++        } else if siteSet.contains("l18_out"), let l18Layer {
++            wanted = [l18Layer]
++        } else {
++            wanted = []
++        }
++        for i in wanted { dirs[i] = try vec("layers.\(i).direction") }
++        layerDirections = dirs
++        eval(([embedDirection] + layerDirections).compactMap { $0 })
++    }
++
++    /// The direction removed at `site` (and `layer` for per-layer sites), or nil when that site is off.
++    public func direction(site: String, layer: Int? = nil) -> MLXArray? {
++        guard sites.contains(site) else { return nil }
++        if site == "embed" { return embedDirection }
++        guard let layer, layer >= 0, layer < layerDirections.count else { return nil }
++        return layerDirections[layer]
++    }
++
++    public var summary: String {
++        let n = layerDirections.compactMap { $0 }.count + (embedDirection == nil ? 0 : 1)
++        let order = ["embed", "attn_out", "moe_out", "l18_out"].filter { sites.contains($0) }
++        return "\(Self.format): \(n) directions, sites \(order.joined(separator: ", "))"
++    }
++
++    /// `x - d (d · x)` along the last axis, in float32, returned in `x`'s dtype.
++    static func projectOut(_ x: MLXArray, _ d: MLXArray) -> MLXArray {
++        let xf = x.asType(.float32)
++        let coef = matmul(xf, d.reshaped(-1, 1)) // [..., 1]
++        return (xf - coef * d).asType(x.dtype)
++    }
++}
+diff --git a/runtime_swift/Sources/LookAtMyQuantInkling/InklingSplit.swift b/runtime_swift/Sources/LookAtMyQuantInkling/InklingSplit.swift
+index 50eda94..9fbbd2a 100644
+--- a/runtime_swift/Sources/LookAtMyQuantInkling/InklingSplit.swift
++++ b/runtime_swift/Sources/LookAtMyQuantInkling/InklingSplit.swift
+@@ -92,6 +92,13 @@ public struct InklingSplitManifest: Decodable {
+         public let bypass_l18_on_effort0: Bool?
+     }
+ 
++    /// Optional residual-writer ablation (see `InklingResidualAblation`).
++    public struct Ablation: Decodable {
++        public let format: String
++        public let file: String
++        public let sites: [String]
++    }
++
+     public let cache_bytes: Int
+     public let kept_experts: Int
+     public let kept_bytes: Int
+@@ -101,6 +108,7 @@ public struct InklingSplitManifest: Decodable {
+     public let embed: Embed
+     public let l18: L18?
+     public let dual_routers: DualRouters?
++    public let ablation: Ablation?
+     public let layers: [Layer]
+ }
+ 
+@@ -422,8 +430,10 @@ final class InklingInt8Embed: InklingEmbedding {
+     private let scalesOffset: Int
+     private let embedNormW: MLXArray
+     private let eps: Float
++    private let ablateDirection: MLXArray?
+ 
+-    init(directory: URL, info: InklingSplitManifest.Embed, embedNormW: MLXArray, eps: Float) throws {
++    init(directory: URL, info: InklingSplitManifest.Embed, embedNormW: MLXArray, eps: Float, ablateDirection: MLXArray? = nil) throws {
++        self.ablateDirection = ablateDirection
+         mapped = try Data(contentsOf: directory.appending(path: info.file), options: .alwaysMapped)
+         rows = info.rows
+         dim = info.dim
+@@ -447,7 +457,9 @@ final class InklingInt8Embed: InklingEmbedding {
+                 for j in 0 ..< n { z[t * n + j] = Float(row[j]) * scale }
+             }
+         }
+-        return InklingOps.rmsNorm(MLXArray(z, [1, T, n]), weight: embedNormW, eps: eps)
++        var x = MLXArray(z, [1, T, n])
++        if let d = ablateDirection { x = InklingResidualAblation.projectOut(x, d) }
++        return InklingOps.rmsNorm(x, weight: embedNormW, eps: eps)
+     }
+ }
+ 
+-- 
+2.43.0
+

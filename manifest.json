@@ -1,0 +1,44 @@
+{
+  "format": "inkling2-packed-v1-sqyfr",
+  "plan": "plan_v5_8p9GB.json",
+  "plan_total_gb": 8.8575,
+  "packed_text_gb": 8.8511,
+  "fmt_ids": {
+    "ht1": 0,
+    "ht2": 1,
+    "ht3": 2,
+    "rtr1": 3,
+    "rtr2": 4,
+    "rtr3": 5,
+    "rtr4": 6,
+    "nvfp4": 7
+  },
+  "luts": {
+    "ht3": [
+      1024,
+      2
+    ],
+    "ht2": [
+      512,
+      4
+    ],
+    "rtr4": [
+      4096
+    ],
+    "rtr3": [
+      4096
+    ],
+    "rtr2": [
+      4096
+    ],
+    "nvfp4_e2m1": [
+      16
+    ],
+    "nvfp4_e4m3": [
+      256
+    ]
+  },
+  "steering_tensors": 499,
+  "steering_bytes": 121820328,
+  "packed_text_bytes": 8877294824
+}

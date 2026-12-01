@@ -1,0 +1,11 @@
+# Weight files: fetched by download_weights.py, too large for git (see weights.json)
+embed_int8.bin
+head_packed.safetensors
+l18_memory_flash.bin
+layer_*_cold.bin
+layer_*_packed.safetensors
+steering.safetensors
+*.part
+
+__pycache__/
+.DS_Store
